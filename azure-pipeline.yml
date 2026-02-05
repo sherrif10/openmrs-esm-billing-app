@@ -1,0 +1,202 @@
+
+# This pipeline builds the billing module and triggers the distro build
+trigger:
+  branches:
+    include:
+      - dev
+  paths:
+    include:
+      - '*'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - name: nodeVersion
+    value: '18.x'
+  - name: distroRepo
+    value: 'openmrs-medihealth'
+  - name: customModuleRepo
+    value: 'openmrs-custom-medihealth'
+
+stages:
+  - stage: Build
+    displayName: 'Build Billing Module'
+    jobs:
+      - job: BuildJob
+        displayName: 'Build and Test'
+        steps:
+          - task: NodeTool@0
+            displayName: 'Install Node.js'
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - script: |
+              npm ci
+            displayName: 'Install dependencies'
+
+          - script: |
+              npm run lint
+            displayName: 'Run linting'
+            continueOnError: true
+
+          - script: |
+              npm run test
+            displayName: 'Run tests'
+            continueOnError: true
+
+          - script: |
+              npm run build
+            displayName: 'Build module'
+
+          - script: |
+              # Extract version for reference
+              VERSION=$(node -p "require('./package.json').version")
+              echo "Built version: $VERSION"
+              echo "##vso[task.setvariable variable=billingVersion;isOutput=true]$VERSION"
+            name: extractVersion
+            displayName: 'Extract module version'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish build artifacts'
+            inputs:
+              PathtoPublish: 'dist'
+              ArtifactName: 'billing-module-dist'
+              publishLocation: 'Container'
+
+  - stage: UpdateDistro
+    displayName: 'Update Distro Configuration'
+    dependsOn: Build
+    condition: succeeded()
+    jobs:
+      - job: UpdateDistroJob
+        displayName: 'Update package.json and trigger distro build'
+        steps:
+          - checkout: git://MediHealth/openmrs-medihealth
+            persistCredentials: true
+            displayName: 'Checkout distro repository'
+
+          - task: NodeTool@0
+            displayName: 'Install Node.js'
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - script: |
+              # Get the latest version of billing module
+              BILLING_VERSION=$(npm view @medihealth/esm-billing-app version 2>/dev/null || echo "latest")
+              
+              echo "Current billing module version in npm: $BILLING_VERSION"
+              
+              # Navigate to frontend directory
+              cd frontend
+              
+              # Update the billing module version in package.json
+              echo "Updating @medihealth/esm-billing-app to latest..."
+              npm install @medihealth/esm-billing-app@latest --save
+              
+              # Configure git
+              git config user.email "azure-pipeline@medihealth.ng"
+              git config user.name "Azure Pipeline"
+              
+              # Check if there are changes
+              if [[ -n $(git status -s) ]]; then
+                echo "Changes detected in package files"
+                git add package.json package-lock.json
+                git commit -m "chore: update billing module to version $BILLING_VERSION [skip ci]"
+                
+                # Push to the main branch (adjust if using different branch)
+                git push origin HEAD:refs/heads/main
+                
+                echo "##vso[task.setvariable variable=distroUpdated;isOutput=true]true"
+                echo "Successfully updated distro repository"
+              else
+                echo "No changes to commit - billing module is already up to date"
+                echo "##vso[task.setvariable variable=distroUpdated;isOutput=true]false"
+              fi
+            name: updateStep
+            displayName: 'Update distro package.json with latest billing module'
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+  - stage: TriggerDistroBuild
+    displayName: 'Trigger Distro Build'
+    dependsOn: UpdateDistro
+    condition: succeeded()
+    jobs:
+      - job: TriggerJob
+        displayName: 'Trigger distro pipeline'
+        steps:
+          # Option 1: Using TriggerBuild extension (requires marketplace extension)
+          # If you don't have the extension, use Option 2 below
+          
+          # - task: TriggerBuild@4
+          #   displayName: 'Trigger distro build pipeline'
+          #   inputs:
+          #     definitionIsInCurrentTeamProject: true
+          #     buildDefinition: 'openmrs-medihealth-CI'
+          #     queueBuildForUserThatTriggeredBuild: true
+          #     ignoreSslCertificateErrors: false
+          #     useSameSourceVersion: false
+          #     branchToUse: 'main'
+          #     waitForQueuedBuildsToFinish: false
+          #     authenticationMethod: 'OAuth Token'
+          #     password: '$(System.AccessToken)'
+
+          # Option 2: Using REST API (works without extension)
+          - task: PowerShell@2
+            displayName: 'Trigger distro build via REST API'
+            inputs:
+              targetType: 'inline'
+              script: |
+                # Get the pipeline ID (you'll need to update this after creating the distro pipeline)
+                # You can find this in the URL when viewing the pipeline
+                # Example: https://dev.azure.com/medihealthng/MediHealth/_build?definitionId=123
+                # The definitionId is 123
+                
+                $pipelineId = "$(DistroPipelineId)"  # Set this in pipeline variables
+                
+                if ([string]::IsNullOrEmpty($pipelineId)) {
+                  Write-Host "##vso[task.logissue type=warning]DistroPipelineId variable is not set. Please set it in pipeline variables."
+                  Write-Host "After creating the distro pipeline, add a variable 'DistroPipelineId' with the pipeline ID."
+                  exit 0
+                }
+                
+                $organization = "medihealthng"
+                $project = "MediHealth"
+                $branch = "refs/heads/main"
+                
+                $url = "https://dev.azure.com/$organization/$project/_apis/pipelines/$pipelineId/runs?api-version=7.0"
+                
+                $body = @{
+                  resources = @{
+                    repositories = @{
+                      self = @{
+                        refName = $branch
+                      }
+                    }
+                  }
+                  variables = @{
+                    triggeredBy = @{
+                      value = "billing-module-update"
+                    }
+                  }
+                } | ConvertTo-Json -Depth 10
+                
+                $headers = @{
+                  "Content-Type" = "application/json"
+                  "Authorization" = "Bearer $(System.AccessToken)"
+                }
+                
+                try {
+                  Write-Host "Triggering distro pipeline (ID: $pipelineId)..."
+                  $response = Invoke-RestMethod -Uri $url -Method Post -Body $body -Headers $headers
+                  Write-Host "✓ Distro pipeline triggered successfully"
+                  Write-Host "Pipeline Run ID: $($response.id)"
+                  Write-Host "Pipeline URL: https://dev.azure.com/$organization/$project/_build/results?buildId=$($response.id)"
+                } catch {
+                  Write-Host "##vso[task.logissue type=error]Failed to trigger distro pipeline: $_"
+                  Write-Host "Error details: $($_.Exception.Message)"
+                  exit 1
+                }
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
