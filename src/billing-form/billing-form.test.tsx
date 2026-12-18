@@ -177,6 +177,30 @@ describe('BillingForm', () => {
       expect(screen.queryByText(/add items to bill/i)).not.toBeInTheDocument();
     });
 
+    it('should not offer services that have no price', async () => {
+      const user = userEvent.setup();
+      mockUseBillableServices.mockReturnValue({
+        data: [
+          ...mockBillableItems,
+          { uuid: 'service-4', name: 'Unpriced Drug', servicePrices: [] },
+          {
+            uuid: 'service-5',
+            name: 'Zero Priced Drug',
+            servicePrices: [{ uuid: 'price-5', name: 'Default', price: 0 }],
+          },
+        ] as any,
+        error: null,
+        isLoading: false,
+      } as any);
+      render(<BillingForm {...defaultCreateProps} />);
+
+      await user.click(screen.getByRole('combobox'));
+
+      expect(screen.getByText('Consultation')).toBeInTheDocument();
+      expect(screen.queryByText('Unpriced Drug')).not.toBeInTheDocument();
+      expect(screen.queryByText('Zero Priced Drug')).not.toBeInTheDocument();
+    });
+
     it('should call processBillItems on submit in create mode', async () => {
       const user = userEvent.setup();
       render(<BillingForm {...defaultCreateProps} />);
