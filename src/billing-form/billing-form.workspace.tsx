@@ -92,12 +92,15 @@ const BillingForm: React.FC<Workspace2DefinitionProps<BillingFormProps>> = ({
 
   const availableBillableItems = useMemo(() => {
     if (!data) return [];
-    if (!isEditMode) return data;
+    // Only services with a price above 0 can be put on a bill: a service without a price would be added at 0.
+    // Prices are typed in Billable services, which still lists every service.
+    const priced = data.filter((item) => (item.servicePrices ?? []).some((p) => parseFloat(String(p.price)) > 0));
+    if (!isEditMode) return priced;
     const lineItems = bill.lineItems ?? [];
     const existingNames = new Set(
       lineItems.flatMap((lineItem) => [lineItem.billableService, lineItem.item].filter(Boolean)),
     );
-    return data.filter((item) => item.name && !existingNames.has(item.name));
+    return priced.filter((item) => item.name && !existingNames.has(item.name));
   }, [data, isEditMode, bill?.lineItems]);
 
   const selectBillableItem = (item: BillableItem) => {
